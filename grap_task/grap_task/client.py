@@ -3,7 +3,6 @@ import json
 import struct
 import time
 
-
 class ChassisTCPClient:
     def __init__(self, host='172.31.4.222', port=8080):
         self.host = host
@@ -77,17 +76,37 @@ class ChassisTCPClient:
 
 if __name__ == "__main__":
     client = ChassisTCPClient()
+
     try:
         client.connect()
 
-        # 一直保持连接，循环发送/接收
-        # 可以根据需要改成 while True + 键盘输入等
-        
-        client.send_simple_message(msg_id=123, target_address="motor_control", command="收银台")
-        # client.send_simple_message(msg_id=123, target_address="motor_control", command="货架")
+        # 发送导航命令
+        client.send_simple_message(
+            msg_id=123,
+            target_address="motor_control",
+            command="收银台"
+        )
 
+        print("命令已发送，开始等待服务器 response...")
+
+        # 持续监听服务器返回
+        while True:
+            resp = client.recv_response()
+
+            # 判断是否收到 ok
+            command = resp.get("command", None)
+
+            if command == "ok":
+                print("收到服务器 ok，说明导航/任务完成")
+                break
+            else:
+                print(f"收到其他响应：{resp}")
+
+    except KeyboardInterrupt:
+        print("用户手动退出")
 
     except Exception as e:
         print(f"通信错误: {e}")
+
     finally:
         client.close()

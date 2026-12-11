@@ -1,190 +1,219 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import time
+import threading
+
 import rclpy
 from rclpy.node import Node
 from rclpy.action import ActionClient
+
 from nav2_msgs.action import NavigateToPose
 from geometry_msgs.msg import PoseStamped
-from rclpy.duration import Duration
-from grap_task.server import ChassisMessageParser, ChassisTCPServer
-from grap_task.client import ChassisTCPClient
+from action_msgs.msg import GoalStatus
 
-from geometry_msgs.msg import Twist
 
 class Nav2Navigator(Node):
     """
     基于 Nav2 NavigateToPose 的导航封装类：
     - 发送目标点
     - 接收反馈
-    - 获取导航结果
+    - 等待导航结果
+    - 支持外部线程取消当前导航任务
     """
 
     def __init__(self, node_name: str = "nav2_navigator"):
         super().__init__(node_name)
 
-        # 创建 ActionClient，话题名为 Nav2 默认的 `navigate_to_pose`
-        self._action_client = ActionClient(self, NavigateToPose, "/navigate_to_pose")
-        # 状态变量
+        self._action_client = ActionClient(
+            self,
+            NavigateToPose,
+            "/navigate_to_pose"
+        )
+
+        self._lock = threading.Lock()
+
         self._is_navigating = False
         self._current_goal = None
         self._current_goal_handle = None
         self._last_feedback = None
         self._last_result = None
+
         self.status = None
 
-    # ========== 对外接口 ==========
     def is_navigating(self) -> bool:
-        """是否当前有正在执行的导航任务"""
-        return self._is_navigating
+        """当前是否正在导航"""
+        with self._lock:
+            return self._is_navigating
 
     def send_goal(self, pose: PoseStamped):
         """
-        异步发送一个导航目标，立即返回。
-        实际的反馈和结果通过回调处理。
+        异步发送导航目标，返回 send_goal_future。
         """
-        if not self._action_client.wait_for_server():
+        self.get_logger().info("等待 Nav2 NavigateToPose action server...")
+
+        if not self._action_client.wait_for_server(timeout_sec=5.0):
             self.get_logger().error("Nav2 NavigateToPose action server 不可用！")
             return None
 
         goal_msg = NavigateToPose.Goal()
         goal_msg.pose = pose
-        self._current_goal = pose
-        self._is_navigating = True
-        self._last_feedback = None
-        self._last_result = None
+
+        with self._lock:
+            self._current_goal = pose
+            self._current_goal_handle = None
+            self._is_navigating = True
+            self._last_feedback = None
+            self._last_result = None
+            self.status = None
+
         self.get_logger().info(
             f"发送导航目标: frame={pose.header.frame_id}, "
-            f"x={pose.pose.position.x:.2f}, y={pose.pose.position.y:.2f}"
+            f"x={pose.pose.position.x:.3f}, "
+            f"y={pose.pose.position.y:.3f}"
         )
 
-        send_goal_future = self._action_client.send_goal_async(
+        future = self._action_client.send_goal_async(
             goal_msg,
             feedback_callback=self._feedback_callback
         )
-        send_goal_future.add_done_callback(self._goal_response_callback)    
-        return send_goal_future
 
-    def send_goal_and_wait(self, pose: PoseStamped):
-        """
-        方便调试/脚本使用：发送目标并同步等待结果。
+        return future
 
-        注意：
-        - 需要在 rclpy.spin 或者 executor 运行的上下文中使用
-        - timeout 为 None 表示一直等
+    def send_goal_and_wait(self, pose: PoseStamped, executor=None):
         """
-        future = self.send_goal(pose)
-        if future is None:
+        发送导航目标并同步等待结果。
+
+        参数：
+            pose: 目标点
+            executor: 主程序里的 MultiThreadedExecutor
+
+        说明：
+            因为你的主程序已经把 navigator 加进 executor，
+            所以这里不要再用 rclpy.spin_until_future_complete(self, future)，
+            否则容易出现 node already added to executor 的问题。
+        """
+        send_goal_future = self.send_goal(pose)
+
+        if send_goal_future is None:
             return None
 
-        # 等待 goal 是否被接受
-        rclpy.spin_until_future_complete(self, future)
-        if not future.done():
-            self.get_logger().warn("等待导航目标响应超时")
+        # 等待 goal 响应
+        while rclpy.ok() and not send_goal_future.done():
+            if executor is not None:
+                executor.spin_once(timeout_sec=0.1)
+            else:
+                rclpy.spin_once(self, timeout_sec=0.1)
+
+        if not send_goal_future.done():
+            self.get_logger().warn("等待导航目标响应失败")
+            with self._lock:
+                self._is_navigating = False
             return None
 
-        goal_handle = future.result()
+        goal_handle = send_goal_future.result()
+
+        with self._lock:
+            self._current_goal_handle = goal_handle
+
         if not goal_handle.accepted:
             self.get_logger().warn("导航目标被 Nav2 拒绝")
-            self._is_navigating = False
+            with self._lock:
+                self._is_navigating = False
+                self._current_goal_handle = None
             return None
 
         self.get_logger().info("导航目标已被接受，开始执行")
 
-        # 等待结果
         result_future = goal_handle.get_result_async()
-        rclpy.spin_until_future_complete(self, result_future)
+
+        # 等待导航结果
+        while rclpy.ok() and not result_future.done():
+            if executor is not None:
+                executor.spin_once(timeout_sec=0.1)
+            else:
+                rclpy.spin_once(self, timeout_sec=0.1)
+
         if not result_future.done():
-            self.get_logger().warn("等待导航结果超时")
+            self.get_logger().warn("等待导航结果失败")
+            with self._lock:
+                self._is_navigating = False
             return None
-        result = result_future.result().result
-        status = result_future.result().status
-        self.status = status
-        self._last_result = result
-        self._is_navigating = False
-        self.get_logger().info(f"导航任务完成，状态: {status}")
+
+        result_msg = result_future.result()
+        result = result_msg.result
+        status = result_msg.status
+
+        with self._lock:
+            self._last_result = result
+            self.status = status
+            self._is_navigating = False
+            self._current_goal_handle = None
+
+        if status == GoalStatus.STATUS_SUCCEEDED:
+            self.get_logger().info(f"导航任务成功完成，status={status}")
+        elif status == GoalStatus.STATUS_CANCELED:
+            self.get_logger().warn(f"导航任务已被取消，status={status}")
+        elif status == GoalStatus.STATUS_ABORTED:
+            self.get_logger().warn(f"导航任务失败或中止，status={status}")
+        else:
+            self.get_logger().warn(f"导航任务结束，status={status}")
+
         return status
 
     def cancel_current_goal(self):
-        """取消当前导航"""
-        if self._current_goal_handle is not None:
-            cancel_future = self._current_goal_handle.cancel_goal_async()
+        """
+        取消当前 Nav2 导航目标。
+
+        返回：
+            True  : 已发送取消请求
+            False : 当前没有可取消的导航任务
+        """
+        with self._lock:
+            goal_handle = self._current_goal_handle
+            is_navigating = self._is_navigating
+
+        if goal_handle is None:
+            self.get_logger().warn("当前没有可取消的导航 goal_handle")
+            return False
+
+        if not is_navigating:
+            self.get_logger().warn("当前没有正在执行的导航任务")
+            return False
+
+        try:
+            self.get_logger().warn("正在请求取消当前 Nav2 导航任务...")
+            cancel_future = goal_handle.cancel_goal_async()
             cancel_future.add_done_callback(self._cancel_done_callback)
+            return True
 
-    # ========== 内部回调 ==========
-    def _goal_response_callback(self, future):
-        """Nav2 对 goal 请求的响应（是否接受）"""
-        goal_handle = future.result()
-        self._current_goal_handle = goal_handle
-
-        if not goal_handle.accepted:
-            self.get_logger().warn("导航目标被 Nav2 拒绝")
-            self._is_navigating = False
-            return
-
-        self.get_logger().info("导航目标已被接受")
-
-        # 等待结果（异步方式）
-        self.get_logger().info('✅ 目标已接受，等待导航完成...')
-        get_result_future = goal_handle.get_result_async()
-        get_result_future.add_done_callback(self._result_callback)
-
-    def _result_callback(self, future):
-        """导航任务结束回调"""
-        result = future.result().result
-        status = future.result().status
-
-        self._last_result = result
-        self.status = status
-        self._is_navigating = False
-
-        self.get_logger().info(f"导航任务结束，status={status}")
-        # 这里可以根据 status 做额外逻辑，比如重试等
+        except Exception as e:
+            self.get_logger().error(f"取消导航任务失败: {e}")
+            return False
 
     def _feedback_callback(self, feedback_msg):
-        """导航过程中的反馈"""
+        """导航过程反馈"""
         feedback = feedback_msg.feedback
         self._last_feedback = feedback
 
-        # 根据 Nav2 的 feedback 定义，一般会包含当前位姿、剩余距离等字段
-        # 这里简单打印一下剩余距离（不同版本字段名可能略有不同）
         try:
             dist = feedback.distance_remaining
             self.get_logger().info(f"导航中，剩余距离: {dist:.2f} m")
         except AttributeError:
-            self.get_logger().info("收到导航反馈（字段名与当前 Nav2 版本不完全匹配）")
+            self.get_logger().info("收到导航反馈")
 
     def _cancel_done_callback(self, future):
-        self.get_logger().info("取消导航请求已发送")
-        self._is_navigating = False
+        """取消请求完成回调"""
+        try:
+            cancel_response = future.result()
 
-def main():
-    rclpy.init()
-    nav = Nav2Navigator()
+            if len(cancel_response.goals_canceling) > 0:
+                self.get_logger().warn("Nav2 已接受取消请求，导航任务正在取消")
+            else:
+                self.get_logger().warn("Nav2 未取消任何目标，可能目标已经结束")
 
-    # ========== 在主函数中直接写死“回到原点” ==========
-    goal = PoseStamped()
-    goal.header.frame_id = "map"
-    goal.header.stamp = nav.get_clock().now().to_msg()
+        except Exception as e:
+            self.get_logger().error(f"取消导航回调异常: {e}")
 
-    goal.pose.position.x = 0.0
-    goal.pose.position.y = 0.0
-    goal.pose.position.z = 0.0
-
-    # yaw = 0 -> quaternion = (0, 0, sin(0/2), cos(0/2)) = (0, 0, 0, 1)
-    goal.pose.orientation.x = 0.0
-    goal.pose.orientation.y = 0.0
-    goal.pose.orientation.z = 0.0
-    goal.pose.orientation.w = 1.0
-    # ===============================================
-
-    nav.get_logger().info("开始测试：发送“回到原点”目标 (map: x=0,y=0,yaw=0)")
-    status = nav.send_goal_and_wait(goal)
-    nav.get_logger().info(f"回到原点测试结束，Nav2 status={status}")
-
-    nav.destroy_node()
-    rclpy.shutdown()
-
-
-if __name__ == "__main__":
-    main()
+        with self._lock:
+            self._is_navigating = False
